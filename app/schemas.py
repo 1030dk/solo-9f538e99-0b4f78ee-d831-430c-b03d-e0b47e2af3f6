@@ -152,6 +152,59 @@ class StepBody(BaseModel):
     note: str | None = Field(default=None, description="可选备注，不影响执行")
 
 
+class CompactPacketIn(BaseModel):
+    """紧凑批量探测里的单个包：唯一包号 + 初始交换机或到达拍（二选一）。"""
+
+    model_config = {"extra": "allow"}
+
+    id: Any = Field(default=None, description="包号（必填，全部包中唯一；整数包号也接受）")
+    packet_id: Any = Field(default=None, description="id 的别名")
+    initial_switch: str | None = Field(default=None, description="初始所在交换机（须在旧路上）")
+    switch: str | None = Field(default=None, description="initial_switch 的别名")
+    arrival_tick: int | None = Field(
+        default=None, ge=1, le=MAX_TICKS,
+        description=f"到达入口的拍点 1..{MAX_TICKS}；同拍多包按 packets 数组顺序排队",
+    )
+    tick: int | None = Field(default=None, description="arrival_tick 的别名")
+
+
+class CompactWhatIfRequest(BaseModel):
+    """紧凑批量 what-if 复盘请求。
+
+    拓扑/容量字段既可以像 /api/v1/whatif 一样放在 ``drill`` 里，也可以直接平铺在顶层。
+    全部字段在模型层保持宽容，真正的业务校验（包号唯一、≤10 万、12 拍等）
+    由紧凑引擎聚合后返回中文 422。
+    """
+
+    model_config = {"extra": "allow"}
+
+    drill: Any = Field(
+        default=None, description="与 /api/v1/whatif 相同的 drill 对象（拓扑/容量/期限）"
+    )
+    packets: Any = Field(
+        default=None,
+        description=(
+            "批量包列表，每项 {\"id\":\"P1\",\"switch\":\"S\"} 或 "
+            "{\"id\":\"P2\",\"arrival_tick\":3}；合计 ≤ 100000，id 唯一。"
+            "也接受 {包号: 描述} 的对象形式。"
+        ),
+    )
+    script: Any = Field(
+        default=None, description="沿用 what-if 的改表脚本（每拍至多一条 add/delete/replace）"
+    )
+    actions: Any = Field(default=None, description="script 的别名")
+    old_path: Any = None
+    new_path: Any = None
+    table_capacities: Any = None
+    buffer_capacity: Any = None
+    release_per_tick: Any = Field(
+        default=None, description="入口每拍限量放行的实际包数；null=一次全放"
+    )
+    cutover_tick: Any = Field(default=None, description="入口切新路拍点；null=始终旧平面")
+    closed_ticks: Any = Field(default=None, description="入口关闭拍点列表")
+    replay_ticks: Any = Field(default=None, description=f"复放拍数 1..{MAX_TICKS}，缺省 12")
+
+
 class PlanAck(BaseModel):
     status: str
     summary_zh: str

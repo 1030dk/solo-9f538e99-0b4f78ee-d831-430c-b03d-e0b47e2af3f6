@@ -63,8 +63,78 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 - `POST /api/v1/sessions` → `POST /api/v1/sessions/{id}/step`：在 `/docs` 里真正一拍一拍点；
   `.../run` 一次跑完；`GET /api/v1/sessions/{id}` 看当前完整状态。
 - `POST /api/v1/whatif`：非严格破坏性复放（Examples 里有 3 个在途碰撞脚本）。
+- **`POST /api/v1/whatif/compact`：批量探测的紧凑复盘（本次新增，见下节）**。
 - `GET /api/v1/examples`：取全部预置 JSON。
 - `GET /health`。
+
+---
+
+## 2b. 批量探测的紧凑复盘（≤10 万包，先看每拍异常，再凭包号追查）
+
+值班员一次批量投最多 **100000** 个探测包：每个包只填唯一 `id` 加
+**初始交换机 `switch`（须在旧路上）** 或 **到达拍 `arrival_tick`（1..12）** 之一。
+拓扑/容量/改表脚本/`cutover_tick`/`closed_ticks`/`release_per_tick` 与普通 what-if
+完全同义，拓扑既可以放在 `drill` 里，也可以直接平铺。`/docs` → what-if / compact
+分组里有两个一键 Example（跨切路分批放行、500 包同位置改道）。
+
+```jsonc
+POST /api/v1/whatif/compact
+{
+  "drill": { "old_path": ["I","S","A","E"], "new_path": ["I","S","B","E"],
+             "table_capacities": {"S":2, "...":1}, "buffer_capacity": 100 },
+  "packets": [ {"id":"P1","arrival_tick":1}, "...最多 100000 个，id 唯一" ],
+  "script": [ {"tick":1,"action":"add","switch":"S"} ],   // 沿用改表脚本，每拍≤1条
+  "release_per_tick": 2,      // 按“实际包数”限速；null=一次全放
+  "cutover_tick": 3,           // 跨切路的批次按“实际放行拍”选旧/新路
+  "closed_ticks": [],
+  "replay_ticks": 8            // ≤12，缺省 12
+}
+```
+
+口径与普通 what-if 完全一致，并由随机 parity 测试逐包比对：
+
+- **同拍来包按 `packets` 输入顺序 FIFO 排队**；限速、缓冲量、溢出全部按**实际包数**计算；
+- 跨切路被分批放行的包，**路径平面由它真正被放行的那一拍**决定（不是到达拍）；
+- 每拍 `ticks[i]` 报告：`tables` 表项视图、`buffer.used` 缓冲量（实际包数）、
+  `delivered_normal` / `delivered_offpath` 本拍正常 / 偏路径送达数、
+  `anomaly_event_count` 异常事件数（另给 `*.` 的多个近义字段与 `cumulative` 累计值）；
+- 成功后返回 `report_id`。**内存里只保留最近一份成功的紧凑报告**：再成功提交一份，
+  旧 `report_id` 立即 404；校验失败（超 10 万 / 重号 / 拍点越界等 422）不会顶掉当前报告。
+
+**凭报告号 + 包号追查**（任一写法均可）：
+
+```text
+GET /api/v1/whatif/compact/{report_id}/packets/{packet_id}
+GET /api/v1/whatif/compact/packet?report_id=...&packet_id=...
+POST /api/v1/whatif/compact/query   {"report_id":"...","packet_id":"..."}
+```
+
+返回该包的 `release_tick` 放行拍、`hops`/`trajectory`/`visited_switches` 逐跳轨迹、
+`anomalies`（与普通 what-if `violations` 同码：`in_flight_hit_changed_table` /
+`offpath_lookup` / `routing_loop` / `ambiguous_forwarding` / …）和 `final_state` 终态。
+查询**不读取其他包的探测记录**：只用该包自己的输入、紧凑放行批次区间和每拍表状态快照，
+**最多重演这一个包**在 12 拍内的转发（响应里的 `replayed_forward_decisions` 即其重演次数）。
+
+### 为什么加包不会推高两个规模化指标
+
+响应的 `metrics`（同时在顶层冗余 `forward_decisions` / `retained_records`）报告：
+
+| 指标 | 含义 |
+| --- | --- |
+| `forward_decisions` | 引擎**实际执行**的转发判断次数：同一初始交换机的存量包、同一拍实际放行（同平面）的到包各合并为一个“命运组”，每组每拍只判断 1 次，组内包数只作为计数权重 |
+| `retained_records` | 为查包留存的记录数 = `table_state_records`（每拍一份实装表快照，≤12）+ `trajectory_records`（每个命运组一份原型轨迹） |
+
+因此**初始位置集合与实际放行批次不变时，继续向同样的位置/批次加包，这两个数保持不变**
+（有专门的 50 ↔ 5000、5k ↔ 50k 回归断言）；送达/异常等业务计数仍按真实包数加权。
+10 万包整请求在本机 TestClient 约 0.4 s，`forward_decisions` 通常是个位数到几十。
+
+> 为兼容不同调用习惯，额外挂了 `/api/v1/whatif/batch`、`/api/v1/reports/{id}/packets/{pid}`、
+> `/api/v1/compact/...`、最简 `/api/v1/reports/{id}/{pid}` 等路径别名；
+> 向原 `POST /api/v1/whatif` 发带 `"compact": true`（或统一 `packets` 字段、`?compact=1`）
+> 的请求也会进入紧凑复盘。**不带这些信号时，普通复盘的请求与响应逐字段不变。**
+
+交付前 HTTP 自测脚本：`BASE_URL=http://127.0.0.1:8000 python scripts/compact_trial.py`
+（断言跨切路选路、5k/50k 指标不增长、报告单例与 404 行为）。
 
 ---
 
@@ -164,8 +234,13 @@ TRIAL PASS: 在途包改表的护栏与破坏后果均已实测符合预期。
 
 ```bash
 $ python -m pytest
-24 passed in ~0.7s
+37 passed in ~2s
 ```
+
+其中新增 `tests/test_compact_review.py` 的 13 个用例覆盖：/docs 路由可见、
+跨切路按实际放行拍选路、同拍 FIFO、两个规模化指标的加包不变量（存量/到包两种形态）、
+只留最近一份成功报告与失败保留、中文 422 硬校验、10 万包成功、路径别名、
+以及紧凑单包重演与原 `run_whatif` 的逐包 parity。原有 24 个用例全部保持通过。
 
 覆盖：教科书双版本方案、容量 1 的等待替换、缓冲 0/1 刚性边界与归因、期限归因、
 输入硬校验、250 个随机拓扑的“规划→严格复放必到目标”一致性、会话逐拍/409/404、
@@ -178,7 +253,9 @@ what-if 三种碰撞后果、HTTP 错误码，以及宽容输入（全局整数�
 - **Docker 未在本构建沙箱实跑**：环境中没有 `docker`/compose 引擎，因此
   `docker compose up --build` 尚未在这里真正 build/up；已做的是校验
   `docker-compose.yml` 结构合法，并用同一 Python 3.11 解释器通过 uvicorn + TestClient
-  完成全部功能与测试。首次在有 Docker 的机器上仍应实际 `docker compose up --build` 一次确认。
+  完成全部功能与测试。紧凑复盘代码位于 `app/compact.py`，会被现有
+  `COPY app ./app` 一并打进镜像，无需改 Dockerfile/compose。首次在有 Docker 的机器上仍应实际
+  `docker compose up --build` 一次确认。
 - 这是**确定性抽象演练**，不连真实交换机：所谓“双版本”用 `(交换机, 路径版本所需下一跳)`
   表项表达；真实落地需要控制器 / NETCONF / gNMI 的下发、确认与原子性保证。
 - 入口的开/关与旧→新切换被建模为**可与同拍那一条表项操作一起设置**，不占“一条表项”配额；
@@ -200,15 +277,16 @@ app/
   domain.py     # 配置校验、紧凑状态、候选动作、严格逐拍状态机
   planner.py    # 完备 DFS + 最早完成逐层求解 + 约束放松归因
   runner.py     # 动作复放、逐拍表项/缓冲/跳报告、逐包轨迹
-  whatif.py     # 非严格破坏性脚本复放（在途碰撞实测）
+  whatif.py     # 非严格破坏性脚本复放（在途碰撞实测）；转发/改表逻辑被紧凑复盘共用
+  compact.py    # 紧凑批量复盘：命运组聚合、单例报告、表快照 + 单包重演（≤10 万包）
   sessions.py   # 内存逐拍会话
   schemas.py    # Pydantic / OpenAPI 模型（中文说明）
   examples.py   # /docs 一键示例与测试夹具
   service.py    # 编排与报告组装
-  main.py       # FastAPI 路由
+  main.py       # FastAPI 路由（含 /whatif/compact 及路径别名）
 static/index.html
-tests/          # 24 个测试
-scripts/        # 场景核查、随机压测、交付前 HTTP 试跑脚本
+tests/          # 37 个测试（含 test_compact_review.py 13 个紧凑复盘用例）
+scripts/        # 场景核查、随机压测、交付前 HTTP 试跑、compact_trial.py 紧凑复盘自测
 Dockerfile
 docker-compose.yml
 requirements.txt / requirements-dev.txt

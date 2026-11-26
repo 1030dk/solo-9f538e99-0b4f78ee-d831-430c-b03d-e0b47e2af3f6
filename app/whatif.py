@@ -24,6 +24,121 @@ class WhatIfAction:
     old_nexthop: str | None = None
 
 
+def forward_one_hop(
+    stc: Any,
+    items: set[tuple[str, str]] | frozenset[tuple[str, str]],
+    t: int,
+    p: dict[str, Any],
+    emit: Any,
+) -> dict[str, Any] | None:
+    """对单个富包状态 ``p`` 执行第 ``t`` 拍的**一次**转发判断（就地改 p）。
+
+    这是 /api/v1/whatif、紧凑批量复盘（app.compact）以及“凭包号单包重演”
+    共用的唯一转发与异常判定实现，保证三种入口的结论不分叉。
+
+    :param items: 当拍表项阶段之后的实装表 ``{(switch, nexthop)}``
+    :param emit: ``emit(code, detail_zh, **extra)``，上报一条异常（tick 已绑定）
+    :returns: 与原 whatif ``hops`` 元素同构的 dict；歧义暂停 / 不在网时返回 None
+              （歧义在原实现里也不产生 hop 记录，只产生 ambiguous_forwarding 异常）。
+    """
+    if p["state"] != "in_network":
+        return None
+
+    pid = p["id"]
+    s = p["at"]
+    at_items = sorted(nh for ss, nh in items if ss == s)
+
+    expected_nh: str | None = None
+    expected_to: str | None = None
+    if not p["off"] and p["route"] is not None and 0 <= p["idx"] < len(p["route"]):
+        if p["route"][p["idx"]] == s:
+            if p["idx"] + 1 < len(p["route"]):
+                expected_nh = p["route"][p["idx"] + 1]
+                expected_to = expected_nh
+            else:
+                expected_nh = DELIVER
+                expected_to = None
+
+    on_track_item = expected_nh is not None and (s, expected_nh) in items
+
+    if on_track_item:
+        if expected_nh == DELIVER:
+            p["state"] = "delivered"
+            p["delivered_tick"] = t
+            p["events"].append({"tick": t, "type": "deliver", "at_switch": s})
+            return {"packet_id": pid, "at_switch": s,
+                    "used_nexthop": DELIVER, "result": "delivered",
+                    "on_expected_path": True}
+        p["idx"] += 1
+        p["at"] = expected_to
+        p["visited"].append(expected_to)
+        p["events"].append({"tick": t, "type": "hop", "at_switch": s,
+                            "used_nexthop": expected_nh, "to_switch": expected_to,
+                            "on_expected_path": True})
+        return {"packet_id": pid, "at_switch": s,
+                "used_nexthop": expected_nh, "to_switch": expected_to,
+                "result": "forwarded", "on_expected_path": True}
+
+    # 预期表项不在 —— 在途包撞上改表/撤表
+    if expected_nh is not None:
+        emit(
+            "in_flight_hit_changed_table",
+            f"{pid} 是在{'旧' if p['ver'] == 0 else '新'}路放行的包，"
+            f"第 {t} 拍到 {s}：应走 {expected_nh}，但该表项已被增删改破坏；"
+            f"当拍实装下一跳={at_items or '无'}",
+            packet_id=pid, switch=s, expected_nexthop=expected_nh,
+            installed_nexthops=at_items,
+        )
+    else:
+        emit(
+            "offpath_lookup",
+            f"{pid} 已偏离放行路径，第 {t} 拍在 {s} 查实装表：{at_items or '无表项'}",
+            packet_id=pid, switch=s, installed_nexthops=at_items,
+        )
+
+    if len(at_items) == 0:
+        p["state"] = "dropped"
+        p["events"].append({"tick": t, "type": "drop", "at_switch": s,
+                            "detail_zh": "无匹配表项，丢包/黑洞"})
+        return {"packet_id": pid, "at_switch": s,
+                "result": "dropped", "on_expected_path": False}
+
+    if len(at_items) == 1:
+        nh = at_items[0]
+        hop = {"packet_id": pid, "at_switch": s,
+               "used_nexthop": nh, "result": "forwarded_actual",
+               "on_expected_path": False}
+        if nh == DELIVER:
+            p["state"] = "delivered_offpath"
+            p["delivered_tick"] = t
+            p["events"].append({"tick": t, "type": "deliver_offpath", "at_switch": s,
+                                "used_nexthop": nh,
+                                "detail_zh": "按实装表被送往目的地，但已偏离放行路径"})
+        else:
+            if nh in p["visited"]:
+                p["state"] = "loop"
+                emit("routing_loop",
+                     f"{pid} 实际被带回已访问过的 {nh}，形成环路",
+                     packet_id=pid)
+                p["events"].append({"tick": t, "type": "loop", "to_switch": nh})
+            else:
+                p["at"] = nh
+                p["off"] = True
+                p["idx"] = -1
+                p["visited"].append(nh)
+                p["events"].append({"tick": t, "type": "hop_actual", "at_switch": s,
+                                    "used_nexthop": nh, "to_switch": nh,
+                                    "detail_zh": f"按当拍实装表改道到 {nh}（偏离放行路径）"})
+        return hop
+
+    # 多个可能下一跳：歧义暂停（原实现不往 hops 里写记录）
+    p["state"] = "ambiguous"
+    emit("ambiguous_forwarding",
+         f"{s} 对该包存在多个可能下一跳 {at_items}，演练将其标记为歧义并暂停",
+         packet_id=pid)
+    return None
+
+
 def validate_script(
     stc: Any,
     actions: list[dict[str, Any]],
@@ -53,6 +168,62 @@ def validate_script(
     if not (1 <= ticks <= MAX_TICKS):
         errs.append("复放拍数 ticks 必须在 1..12")
     return errs
+
+
+def apply_script_action(
+    stc: Any,
+    items: set[tuple[str, str]],
+    t: int,
+    sa: dict[str, Any] | None,
+    add_violation: Any,
+) -> dict[str, Any]:
+    """执行第 t 拍的一条 add/delete/replace 脚本动作（就地改 items）。
+
+    普通 whatif 与紧凑批量复盘共用，保证改表脚本的接受/拒绝口径完全一致。
+    ``add_violation(t, code, detail_zh, **extra)`` 由调用方提供。
+    """
+    if not sa:
+        return {"kind": "noop"}
+    act, s = sa["action"], sa["switch"]
+    action_report: dict[str, Any]
+    if act == "add":
+        nh = sa.get("nexthop") or stc.new_nh.get(s)
+        action_report = {"kind": "add", "switch": s, "nexthop": nh}
+        if nh is None:
+            add_violation(t, "bad_nexthop", f"{s} 无法推导 add 的下一跳，请显式给 nexthop")
+        elif (s, nh) in items:
+            add_violation(t, "op_redundant", f"{s}→{nh} 已存在，add 被拒")
+        elif sum(1 for ss, _ in items if ss == s) + 1 > stc.caps[s]:
+            add_violation(t, "install_rejected_table_full",
+                          f"{s} 表项已满（上限 {stc.caps[s]}），新增 {nh} 被交换机拒绝",
+                          switch=s)
+        else:
+            items.add((s, nh))
+    elif act == "delete":
+        nh = sa.get("nexthop") or stc.old_nh.get(s)
+        action_report = {"kind": "delete", "switch": s, "nexthop": nh}
+        if (s, nh) in items:
+            items.discard((s, nh))
+        else:
+            add_violation(t, "entry_missing", f"{s}→{nh} 本就不在实装表，delete 空操作")
+    else:  # replace
+        old_nh = sa.get("old_nexthop") or stc.old_nh.get(s)
+        new_nh = sa.get("nexthop") or stc.new_nh.get(s)
+        action_report = {"kind": "replace", "switch": s,
+                         "old_nexthop": old_nh, "nexthop": new_nh}
+        if (s, old_nh) not in items:
+            add_violation(t, "entry_missing",
+                          f"第 {t} 拍替换 {s} 时，旧项 →{old_nh} 已不在",
+                          switch=s)
+        elif (s, new_nh) in items:
+            add_violation(t, "op_redundant", f"{s}→{new_nh} 已存在，replace 无意义")
+        else:
+            items.discard((s, old_nh))
+            items.add((s, new_nh))
+            if sum(1 for ss, _ in items if ss == s) > stc.caps[s]:
+                # 真实交换机上替换通常是原子的、条数不增；只有显式奇怪脚本会到这
+                add_violation(t, "table_full", f"{s} 替换后超表容")
+    return action_report
 
 
 def run_whatif(
@@ -120,48 +291,9 @@ def run_whatif(
         violations.append(v)
 
     for t in range(1, horizon + 1):
-        # 1) 表项动作
-        action_report: dict[str, Any] | None = None
+        # 1) 表项动作（与紧凑复盘共用 apply_script_action）
         sa = script_by_tick.get(t)
-        if sa:
-            act, s = sa["action"], sa["switch"]
-            if act == "add":
-                nh = sa.get("nexthop") or stc.new_nh.get(s)
-                action_report = {"kind": "add", "switch": s, "nexthop": nh}
-                if nh is None:
-                    add_violation(t, "bad_nexthop", f"{s} 无法推导 add 的下一跳，请显式给 nexthop")
-                elif (s, nh) in items:
-                    add_violation(t, "op_redundant", f"{s}→{nh} 已存在，add 被拒")
-                elif sum(1 for ss, _ in items if ss == s) + 1 > stc.caps[s]:
-                    add_violation(t, "install_rejected_table_full",
-                                  f"{s} 表项已满（上限 {stc.caps[s]}），新增 {nh} 被交换机拒绝",
-                                  switch=s)
-                else:
-                    items.add((s, nh))
-            elif act == "delete":
-                nh = sa.get("nexthop") or stc.old_nh.get(sa["switch"])
-                action_report = {"kind": "delete", "switch": s, "nexthop": nh}
-                if (s, nh) in items:
-                    items.discard((s, nh))
-                else:
-                    add_violation(t, "entry_missing", f"{s}→{nh} 本就不在实装表，delete 空操作")
-            else:  # replace
-                old_nh = sa.get("old_nexthop") or stc.old_nh.get(s)
-                new_nh = sa.get("nexthop") or stc.new_nh.get(s)
-                action_report = {"kind": "replace", "switch": s,
-                                "old_nexthop": old_nh, "nexthop": new_nh}
-                if (s, old_nh) not in items:
-                    add_violation(t, "entry_missing",
-                                  f"第 {t} 拍替换 {s} 时，旧项 →{old_nh} 已不在",
-                                  switch=s)
-                elif (s, new_nh) in items:
-                    add_violation(t, "op_redundant", f"{s}→{new_nh} 已存在，replace 无意义")
-                else:
-                    items.discard((s, old_nh))
-                    items.add((s, new_nh))
-                    if sum(1 for ss, _ in items if ss == s) > stc.caps[s]:
-                        # 真实交换机上替换通常是原子的、条数不增；只有显式奇怪脚本会到这
-                        add_violation(t, "table_full", f"{s} 替换后超表容")
+        action_report = apply_script_action(stc, items, t, sa, add_violation)
 
         # 2) 入口平面 / 开关
         plane = 1 if (cutover_tick is not None and t >= cutover_tick) else 0
@@ -209,100 +341,17 @@ def run_whatif(
 
         # 5) 逐包走一跳（按当拍实装表，不保证仍在原路径上）
         hops_report: list[dict[str, Any]] = []
+
+        def emit_packet_violation(code: str, zh: str, **extra: Any) -> None:
+            add_violation(t, code, zh, **extra)
+
         for idx in sorted(packets):
             p = packets[idx]
             if p["state"] != "in_network":
                 continue
-            s = p["at"]
-            at_items = sorted(nh for ss, nh in items if ss == s)
-
-            expected_nh: str | None = None
-            expected_to: str | None = None
-            if not p["off"] and p["route"] is not None and 0 <= p["idx"] < len(p["route"]):
-                if p["route"][p["idx"]] == s:
-                    if p["idx"] + 1 < len(p["route"]):
-                        expected_nh = p["route"][p["idx"] + 1]
-                        expected_to = expected_nh
-                    else:
-                        expected_nh = DELIVER
-                        expected_to = None
-
-            on_track_item = expected_nh is not None and (s, expected_nh) in items
-
-            if on_track_item:
-                if expected_nh == DELIVER:
-                    p["state"] = "delivered"
-                    p["delivered_tick"] = t
-                    p["events"].append({"tick": t, "type": "deliver", "at_switch": s})
-                    hops_report.append({"packet_id": p["id"], "at_switch": s,
-                                        "used_nexthop": DELIVER, "result": "delivered",
-                                        "on_expected_path": True})
-                else:
-                    p["idx"] += 1
-                    p["at"] = expected_to
-                    p["visited"].append(expected_to)
-                    p["events"].append({"tick": t, "type": "hop", "at_switch": s,
-                                        "used_nexthop": expected_nh, "to_switch": expected_to,
-                                        "on_expected_path": True})
-                    hops_report.append({"packet_id": p["id"], "at_switch": s,
-                                        "used_nexthop": expected_nh, "to_switch": expected_to,
-                                        "result": "forwarded", "on_expected_path": True})
-                continue
-
-            # 预期表项不在 —— 在途包撞上改表/撤表
-            if expected_nh is not None:
-                add_violation(
-                    t, "in_flight_hit_changed_table",
-                    f"{p['id']} 是在{'旧' if p['ver'] == 0 else '新'}路放行的包，"
-                    f"第 {t} 拍到 {s}：应走 {expected_nh}，但该表项已被增删改破坏；"
-                    f"当拍实装下一跳={at_items or '无'}",
-                    packet_id=p["id"], switch=s, expected_nexthop=expected_nh,
-                    installed_nexthops=at_items,
-                )
-            else:
-                add_violation(
-                    t, "offpath_lookup",
-                    f"{p['id']} 已偏离放行路径，第 {t} 拍在 {s} 查实装表：{at_items or '无表项'}",
-                    packet_id=p["id"], switch=s, installed_nexthops=at_items,
-                )
-
-            if len(at_items) == 0:
-                p["state"] = "dropped"
-                p["events"].append({"tick": t, "type": "drop", "at_switch": s,
-                                    "detail_zh": "无匹配表项，丢包/黑洞"})
-                hops_report.append({"packet_id": p["id"], "at_switch": s,
-                                    "result": "dropped", "on_expected_path": False})
-            elif len(at_items) == 1:
-                nh = at_items[0]
-                hops_report.append({"packet_id": p["id"], "at_switch": s,
-                                    "used_nexthop": nh, "result": "forwarded_actual",
-                                    "on_expected_path": False})
-                if nh == DELIVER:
-                    p["state"] = "delivered_offpath"
-                    p["delivered_tick"] = t
-                    p["events"].append({"tick": t, "type": "deliver_offpath", "at_switch": s,
-                                        "used_nexthop": nh,
-                                        "detail_zh": "按实装表被送往目的地，但已偏离放行路径"})
-                else:
-                    if nh in p["visited"]:
-                        p["state"] = "loop"
-                        add_violation(t, "routing_loop",
-                                      f"{p['id']} 实际被带回已访问过的 {nh}，形成环路",
-                                      packet_id=p["id"])
-                        p["events"].append({"tick": t, "type": "loop", "to_switch": nh})
-                    else:
-                        p["at"] = nh
-                        p["off"] = True
-                        p["idx"] = -1
-                        p["visited"].append(nh)
-                        p["events"].append({"tick": t, "type": "hop_actual", "at_switch": s,
-                                            "used_nexthop": nh, "to_switch": nh,
-                                            "detail_zh": f"按当拍实装表改道到 {nh}（偏离放行路径）"})
-            else:
-                p["state"] = "ambiguous"
-                add_violation(t, "ambiguous_forwarding",
-                              f"{s} 对该包存在多个可能下一跳 {at_items}，演练将其标记为歧义并暂停",
-                              packet_id=p["id"])
+            hop = forward_one_hop(stc, items, t, p, emit_packet_violation)
+            if hop is not None:
+                hops_report.append(hop)
 
         tick_reports.append({
             "tick": t,

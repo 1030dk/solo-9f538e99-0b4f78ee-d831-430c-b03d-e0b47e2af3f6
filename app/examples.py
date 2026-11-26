@@ -121,6 +121,59 @@ INFLIGHT_DELETE_WHATIF: dict[str, Any] = {
     "replay_ticks": 2,
 }
 
+# 8) 紧凑批量复盘：同拍 6 包按输入顺序排队，每拍限量 2 个，
+#    放行批次跨越第 3 拍的 cutover —— 前 4 个走旧路、后 2 个走新路。
+#    表容 2 让 S 上旧 S→A 与新 S→B 共存，另在第 2 拍补齐 B→E。
+def _compact_cross_cutover() -> dict[str, Any]:
+    packets = [{"id": f"P{i}", "arrival_tick": 1} for i in range(1, 7)]
+    return {
+        "drill": {
+            "prefix": "198.51.100.0/24",
+            "old_path": ["I", "S", "A", "E"],
+            "new_path": ["I", "S", "B", "E"],
+            "table_capacities": {"I": 2, "S": 2, "A": 1, "B": 1, "E": 1},
+            "buffer_capacity": 100,
+        },
+        "packets": packets,
+        "script": [
+            {"tick": 1, "action": "add", "switch": "S"},   # 加 S→B（新路下一跳）
+            {"tick": 2, "action": "add", "switch": "B"},   # 补 B→E
+        ],
+        "release_per_tick": 2,
+        "cutover_tick": 3,
+        "closed_ticks": [],
+        "replay_ticks": 8,
+    }
+
+
+COMPACT_CROSS_CUTOVER: dict[str, Any] = _compact_cross_cutover()
+
+# 9) 紧凑批量 + 在途碰撞：大量同初始交换机 S 的包，第 1 拍被 replace 改道，
+#    第 2 拍补齐 B→E，于是整组偏路径送达（计数按实际包数加权）。
+COMPACT_MASS_DIVERT: dict[str, Any] = {
+    "old_path": ["I", "S", "A", "E"],
+    "new_path": ["I", "S", "B", "E"],
+    "table_capacities": {"I": 1, "S": 1, "A": 1, "B": 1, "E": 1},
+    "buffer_capacity": 10,
+    "packets": [{"id": f"M{i:05d}", "switch": "S"} for i in range(1, 501)],
+    "script": [
+        {"tick": 1, "action": "replace", "switch": "S"},
+        {"tick": 2, "action": "add", "switch": "B"},
+    ],
+    "replay_ticks": 4,
+}
+
+COMPACT_EXAMPLES: dict[str, dict[str, Any]] = {
+    "紧凑_同拍排队_跨切路分批放行": {
+        "summary": "紧凑复盘·同拍 6 包 + 每拍放 2 + 第 3 拍切新：验证按实际放行拍选路",
+        "value": COMPACT_CROSS_CUTOVER,
+    },
+    "紧凑_500包同位置_replace改道": {
+        "summary": "紧凑复盘·500 个包同初始交换机：转发判断/留存记录不随包数增长",
+        "value": COMPACT_MASS_DIVERT,
+    },
+}
+
 PLAN_EXAMPLES: dict[str, dict[str, Any]] = {
     "宽裕双版本_有解": {
         "summary": "有解·双版本共存（推荐先试）",
@@ -169,4 +222,6 @@ ALL_FIXTURES: dict[str, Any] = {
     "inflight_whatif": INFLIGHT_WHATIF,
     "inflight_replace_blackhole": INFLIGHT_REPLACE_BLACKHOLE,
     "inflight_delete_whatif": INFLIGHT_DELETE_WHATIF,
+    "compact_cross_cutover": COMPACT_CROSS_CUTOVER,
+    "compact_mass_divert": COMPACT_MASS_DIVERT,
 }
